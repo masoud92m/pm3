@@ -72,16 +72,17 @@ jobs:
 
       - name: Package portable Linux archive
         run: |
-          mkdir -p dist
-          cp "target/${{ matrix.target }}/release/pm3" dist/pm3
-          chmod +x dist/pm3
-          file dist/pm3
+          PKG_DIR="pm3-${{ matrix.target }}"
+          rm -rf "$PKG_DIR" && mkdir -p "$PKG_DIR"
+          cp "target/${{ matrix.target }}/release/pm3" "$PKG_DIR/pm3"
+          chmod +x "$PKG_DIR/pm3"
+          file "$PKG_DIR/pm3"
           if [ "${{ matrix.run_test }}" = "true" ]; then
-            ./dist/pm3 --version
+            ./"$PKG_DIR"/pm3 --version
           fi
-          cp README.md LICENSE install.sh uninstall.sh dist/
-          ARCHIVE="pm3-${{ matrix.target }}.tar.gz"
-          tar -C dist -czf "$ARCHIVE" pm3 README.md LICENSE install.sh uninstall.sh
+          cp README.md LICENSE install.sh uninstall.sh "$PKG_DIR/"
+          ARCHIVE="${PKG_DIR}.tar.gz"
+          tar -czf "$ARCHIVE" "$PKG_DIR"
           sha256sum "$ARCHIVE" > "${ARCHIVE}.sha256"
           ls -lh "$ARCHIVE"
 
@@ -141,12 +142,13 @@ jobs:
         run: |
           for TARGET in aarch64-apple-darwin x86_64-apple-darwin; do
             cargo build --release --locked --target "$TARGET"
-            rm -rf dist && mkdir -p dist
-            cp "target/${TARGET}/release/pm3" dist/pm3
-            chmod +x dist/pm3
-            cp README.md LICENSE install.sh uninstall.sh dist/
-            ARCHIVE="pm3-${TARGET}.tar.gz"
-            tar -C dist -czf "$ARCHIVE" pm3 README.md LICENSE install.sh uninstall.sh
+            PKG_DIR="pm3-${TARGET}"
+            rm -rf "$PKG_DIR" && mkdir -p "$PKG_DIR"
+            cp "target/${TARGET}/release/pm3" "$PKG_DIR/pm3"
+            chmod +x "$PKG_DIR/pm3"
+            cp README.md LICENSE install.sh uninstall.sh "$PKG_DIR/"
+            ARCHIVE="${PKG_DIR}.tar.gz"
+            tar -czf "$ARCHIVE" "$PKG_DIR"
             shasum -a 256 "$ARCHIVE" > "${ARCHIVE}.sha256"
           done
           cat *.sha256 > SHA256SUMS-macos.txt

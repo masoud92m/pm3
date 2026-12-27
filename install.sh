@@ -278,9 +278,9 @@ resolve_or_build_pm3_binary() {
             ;;
     esac
     tmp_dl="$(mktemp -d)"
-    local url="https://github.com/masoud92m/linux/releases/download/pm3-v0.1.0/pm3-${target_triple}.tar.gz"
+    local url="https://github.com/masoud92m/pm3/releases/latest/download/pm3-${target_triple}.tar.gz"
     echo -e "${CYAN}[PM3] Downloading static portable binary (${target_triple})...${RESET}" >&2
-    curl -fsSL "$url" | tar -xz -C "$tmp_dl" pm3
+    curl -fsSL "$url" | tar -xz -C "$tmp_dl" --strip-components=1 "pm3-${target_triple}/pm3"
     chmod +x "$tmp_dl/pm3"
     echo "$tmp_dl/pm3"
 }

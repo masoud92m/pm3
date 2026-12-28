@@ -163,7 +163,7 @@ impl Default for AppSpec {
             disable_logs: false,
             autorestart: true,
             autostart: true,
-            max_restarts: 15,
+            max_restarts: 16,
             min_uptime_ms: 1000,
             restart_delay_ms: 0,
             exp_backoff_restart_delay_ms: 0,

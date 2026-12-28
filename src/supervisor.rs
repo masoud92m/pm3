@@ -541,6 +541,9 @@ impl Supervisor {
             mp.restart_time = mp.restart_time.saturating_add(1);
             mp.unstable_restarts = 0;
             mp.current_backoff_ms = 0;
+            if mp.created_at == 0 {
+                mp.created_at = now_epoch_ms();
+            }
         }
         self.spawn_process(pm_id)?;
         Ok(())
@@ -741,24 +744,37 @@ impl Supervisor {
                         continue;
                     }
 
-                    if ran_for_ms < mp.spec.min_uptime_ms {
+                    let min_uptime = mp.spec.min_uptime_ms;
+                    let max_restarts = mp.spec.max_restarts;
+                    // Match PM2 lib/God.js: only count unstable restarts inside (min_uptime * max_restarts) from created_at
+                    let within_unstable_window = max_restarts > 0
+                        && mp.created_at > 0
+                        && now.saturating_sub(mp.created_at)
+                            < min_uptime.saturating_mul(max_restarts as u64);
+
+                    if within_unstable_window && ran_for_ms < min_uptime {
                         mp.unstable_restarts = mp.unstable_restarts.saturating_add(1);
-                    } else {
+                    } else if ran_for_ms >= min_uptime {
                         mp.unstable_restarts = 0;
                         mp.current_backoff_ms = 0;
                     }
 
-                    if mp.spec.max_restarts > 0 && mp.unstable_restarts >= mp.spec.max_restarts {
+                    if max_restarts > 0 && mp.unstable_restarts >= max_restarts {
                         mp.status = ProcStatus::Errored;
                         mp.next_restart_at_ms = None;
+                        mp.unstable_restarts = 0;
+                        mp.created_at = 0;
                         continue;
                     }
 
+                    // Match PM2 lib/God.js: exp_backoff multiplies previous delay by 1.5 up to 15000ms cap
                     let delay = if mp.spec.exp_backoff_restart_delay_ms > 0 {
                         let next_b = if mp.current_backoff_ms == 0 {
                             mp.spec.exp_backoff_restart_delay_ms
                         } else {
-                            (mp.current_backoff_ms * 2).min(15_000)
+                            ((mp.current_backoff_ms as f64) * 1.5)
+                                .floor()
+                                .min(15_000.0) as u64
                         };
                         mp.current_backoff_ms = next_b;
                         next_b

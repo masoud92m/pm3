@@ -517,6 +517,7 @@ pub fn parse_app_value(val: &Value, base_dir: &Path) -> Result<AppSpec, String> 
     }
     if let Some(mr) = obj.get("max_restarts").and_then(Value::as_u64) {
         spec.max_restarts = mr as u32;
+        spec.max_restarts_explicit = true;
     }
     if let Some(mu) = obj.get("min_uptime") {
         if let Some(ms) = value_to_duration_ms(mu) {

@@ -746,20 +746,28 @@ impl Supervisor {
 
                     let min_uptime = mp.spec.min_uptime_ms;
                     let max_restarts = mp.spec.max_restarts;
-                    // Match PM2 lib/God.js: only count unstable restarts inside (min_uptime * max_restarts) from created_at
-                    let within_unstable_window = max_restarts > 0
-                        && mp.created_at > 0
-                        && now.saturating_sub(mp.created_at)
-                            < min_uptime.saturating_mul(max_restarts as u64);
+                    let has_throttled_delay =
+                        mp.spec.restart_delay_ms > 0 || mp.spec.exp_backoff_restart_delay_ms > 0;
+                    // Enforce unstable-restart stop limit when:
+                    // - user explicitly set max_restarts (> 0), OR
+                    // - no restart_delay / exp_backoff_restart_delay is active (inside min_uptime * max_restarts window).
+                    // When restart_delay / exp_backoff is set without an explicit max_restarts, retry indefinitely
+                    // without depending on slow process-spawn jitter.
+                    let enforce_limit = max_restarts > 0
+                        && (mp.spec.max_restarts_explicit
+                            || (!has_throttled_delay
+                                && mp.created_at > 0
+                                && now.saturating_sub(mp.created_at)
+                                    < min_uptime.saturating_mul(max_restarts as u64)));
 
-                    if within_unstable_window && ran_for_ms < min_uptime {
+                    if enforce_limit && ran_for_ms < min_uptime {
                         mp.unstable_restarts = mp.unstable_restarts.saturating_add(1);
                     } else if ran_for_ms >= min_uptime {
                         mp.unstable_restarts = 0;
                         mp.current_backoff_ms = 0;
                     }
 
-                    if max_restarts > 0 && mp.unstable_restarts >= max_restarts {
+                    if enforce_limit && mp.unstable_restarts >= max_restarts {
                         mp.status = ProcStatus::Errored;
                         mp.next_restart_at_ms = None;
                         mp.unstable_restarts = 0;

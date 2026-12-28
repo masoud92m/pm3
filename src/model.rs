@@ -103,6 +103,8 @@ pub struct AppSpec {
     pub autorestart: bool,
     pub autostart: bool,
     pub max_restarts: u32,
+    #[serde(default)]
+    pub max_restarts_explicit: bool,
     pub min_uptime_ms: u64,
     pub restart_delay_ms: u64,
     pub exp_backoff_restart_delay_ms: u64,
@@ -164,6 +166,7 @@ impl Default for AppSpec {
             autorestart: true,
             autostart: true,
             max_restarts: 16,
+            max_restarts_explicit: false,
             min_uptime_ms: 1000,
             restart_delay_ms: 0,
             exp_backoff_restart_delay_ms: 0,

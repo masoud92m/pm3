@@ -873,6 +873,7 @@ fn cmd_start(paths: &PmPaths, args: &[String]) -> Result<(), String> {
         }
         if let Some(mr) = max_restarts {
             sp.max_restarts = mr;
+            sp.max_restarts_explicit = true;
         }
         if let Some(mu) = min_uptime {
             sp.min_uptime_ms = mu;

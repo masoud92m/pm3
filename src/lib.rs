@@ -8,6 +8,9 @@ pub mod metrics;
 pub mod model;
 pub mod ops;
 pub mod paths;
+pub mod self_update;
 pub mod serve;
 pub mod supervisor;
 pub mod tui;
+#[cfg(windows)]
+pub mod win32;

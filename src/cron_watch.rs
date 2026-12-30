@@ -57,29 +57,46 @@ impl CronSchedule {
     }
 
     pub fn matches_local_now(&self) -> Option<i64> {
-        unsafe {
+        #[cfg(unix)]
+        let (min, hour, dom, mon, dow, cur_min_epoch) = unsafe {
             let now = libc::time(std::ptr::null_mut());
             let mut tm: libc::tm = std::mem::zeroed();
             if libc::localtime_r(&now, &mut tm).is_null() {
                 return None;
             }
-            let min = tm.tm_min as u32;
-            let hour = tm.tm_hour as u32;
-            let dom = tm.tm_mday as u32;
-            let mon = (tm.tm_mon + 1) as u32;
-            let dow = tm.tm_wday as u32;
+            (
+                tm.tm_min as u32,
+                tm.tm_hour as u32,
+                tm.tm_mday as u32,
+                (tm.tm_mon + 1) as u32,
+                tm.tm_wday as u32,
+                now / 60,
+            )
+        };
+        #[cfg(windows)]
+        let (min, hour, dom, mon, dow, cur_min_epoch) = unsafe {
+            let mut st = crate::win32::SYSTEMTIME::default();
+            crate::win32::GetLocalTime(&mut st);
+            (
+                st.wMinute as u32,
+                st.wHour as u32,
+                st.wDay as u32,
+                st.wMonth as u32,
+                st.wDayOfWeek as u32,
+                (crate::paths::now_epoch_ms() / 60_000) as i64,
+            )
+        };
 
-            let matched = ((self.minutes >> min) & 1 != 0)
-                && ((self.hours >> hour) & 1 != 0)
-                && ((self.days_of_month >> dom) & 1 != 0)
-                && ((self.months >> mon) & 1 != 0)
-                && ((self.days_of_week >> dow) & 1 != 0);
+        let matched = ((self.minutes >> min) & 1 != 0)
+            && ((self.hours >> hour) & 1 != 0)
+            && ((self.days_of_month >> dom) & 1 != 0)
+            && ((self.months >> mon) & 1 != 0)
+            && ((self.days_of_week >> dow) & 1 != 0);
 
-            if matched {
-                Some(now / 60)
-            } else {
-                None
-            }
+        if matched {
+            Some(cur_min_epoch)
+        } else {
+            None
         }
     }
 }
@@ -408,7 +425,7 @@ fn should_ignore_path(path: &Path, patterns: &[String]) -> bool {
     if fname.starts_with('.') && fname.contains(".pm3tmp.") {
         return true;
     }
-    let full = path.to_string_lossy();
+    let full = path.to_string_lossy().replace('\\', "/");
     for pat in patterns {
         let p = pat.trim();
         if p.is_empty() {

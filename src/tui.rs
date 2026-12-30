@@ -21,7 +21,17 @@ const MAGENTA: &str = "\x1b[35m";
 const BLUE: &str = "\x1b[34m";
 
 fn colors_enabled() -> bool {
-    std::env::var_os("NO_COLOR").is_none() && unsafe { libc::isatty(libc::STDOUT_FILENO) == 1 }
+    if std::env::var_os("NO_COLOR").is_some() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        unsafe { libc::isatty(libc::STDOUT_FILENO) == 1 }
+    }
+    #[cfg(windows)]
+    {
+        crate::win32::is_stdout_tty()
+    }
 }
 
 fn paint(text: &str, color: &str, use_color: bool) -> String {
@@ -287,8 +297,20 @@ pub struct LogSource {
 }
 
 static STREAM_STOP: AtomicBool = AtomicBool::new(false);
+
+#[cfg(unix)]
 extern "C" fn on_sigint_stream(_sig: libc::c_int) {
     STREAM_STOP.store(true, Ordering::SeqCst);
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn on_win_ctrl_stream(ctrl_type: crate::win32::DWORD) -> crate::win32::BOOL {
+    if ctrl_type == crate::win32::CTRL_C_EVENT || ctrl_type == crate::win32::CTRL_BREAK_EVENT {
+        STREAM_STOP.store(true, Ordering::SeqCst);
+        1
+    } else {
+        0
+    }
 }
 
 /// Reads the last `n` lines from `path` in O(n) reverse 16KB chunks so multi-GB logs tail in < 0.2ms!
@@ -384,9 +406,14 @@ pub fn stream_logs(
     }
 
     STREAM_STOP.store(false, Ordering::SeqCst);
+    #[cfg(unix)]
     unsafe {
         libc::signal(libc::SIGINT, on_sigint_stream as *const () as usize);
         libc::signal(libc::SIGTERM, on_sigint_stream as *const () as usize);
+    }
+    #[cfg(windows)]
+    unsafe {
+        let _ = crate::win32::SetConsoleCtrlHandler(Some(on_win_ctrl_stream), 1);
     }
 
     #[cfg(target_os = "linux")]
@@ -509,11 +536,13 @@ fn emit_log_line(
 // Interactive `pm3 monit` Full-Screen ANSI Terminal UI (Zero Heavy Crates!)
 // ============================================================================
 
+#[cfg(unix)]
 struct RawTermGuard {
     orig: libc::termios,
     active: bool,
 }
 
+#[cfg(unix)]
 impl RawTermGuard {
     fn enter() -> Option<Self> {
         unsafe {
@@ -538,6 +567,7 @@ impl RawTermGuard {
     }
 }
 
+#[cfg(unix)]
 impl Drop for RawTermGuard {
     fn drop(&mut self) {
         if self.active {
@@ -550,7 +580,71 @@ impl Drop for RawTermGuard {
     }
 }
 
+#[cfg(windows)]
+struct RawTermGuard {
+    h_in: crate::win32::HANDLE,
+    h_out: crate::win32::HANDLE,
+    orig_in: crate::win32::DWORD,
+    orig_out: crate::win32::DWORD,
+    active: bool,
+}
+
+#[cfg(windows)]
+impl RawTermGuard {
+    fn enter() -> Option<Self> {
+        use crate::win32::{
+            GetConsoleMode, GetStdHandle, SetConsoleMode, DWORD, ENABLE_ECHO_INPUT,
+            ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING,
+            INVALID_HANDLE_VALUE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+        };
+        unsafe {
+            let h_in = GetStdHandle(STD_INPUT_HANDLE);
+            let h_out = GetStdHandle(STD_OUTPUT_HANDLE);
+            if h_in.is_null()
+                || h_in == INVALID_HANDLE_VALUE
+                || h_out.is_null()
+                || h_out == INVALID_HANDLE_VALUE
+            {
+                return None;
+            }
+            let (mut orig_in, mut orig_out): (DWORD, DWORD) = (0, 0);
+            if GetConsoleMode(h_in, &mut orig_in) == 0 || GetConsoleMode(h_out, &mut orig_out) == 0
+            {
+                return None;
+            }
+            let raw_in = orig_in & !(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT | ENABLE_PROCESSED_INPUT);
+            let vt_out = orig_out | ENABLE_VIRTUAL_TERMINAL_PROCESSING;
+            let _ = SetConsoleMode(h_in, raw_in);
+            let _ = SetConsoleMode(h_out, vt_out);
+            print!("\x1b[?1049h\x1b[?25l");
+            let _ = io::stdout().flush();
+            Some(Self {
+                h_in,
+                h_out,
+                orig_in,
+                orig_out,
+                active: true,
+            })
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for RawTermGuard {
+    fn drop(&mut self) {
+        if self.active {
+            unsafe {
+                let _ = crate::win32::SetConsoleMode(self.h_in, self.orig_in);
+                let _ = crate::win32::SetConsoleMode(self.h_out, self.orig_out);
+            }
+            print!("\x1b[?25h\x1b[?1049l");
+            let _ = io::stdout().flush();
+        }
+    }
+}
+
 fn term_dimensions() -> (usize, usize) {
+    #[cfg(unix)]
     unsafe {
         let mut ws: libc::winsize = std::mem::zeroed();
         if libc::ioctl(libc::STDOUT_FILENO, libc::TIOCGWINSZ, &mut ws) == 0
@@ -560,7 +654,111 @@ fn term_dimensions() -> (usize, usize) {
             return (ws.ws_col as usize, ws.ws_row as usize);
         }
     }
+    #[cfg(windows)]
+    unsafe {
+        use crate::win32::{
+            GetConsoleScreenBufferInfo, GetStdHandle, CONSOLE_SCREEN_BUFFER_INFO,
+            INVALID_HANDLE_VALUE, STD_OUTPUT_HANDLE,
+        };
+        let h_out = GetStdHandle(STD_OUTPUT_HANDLE);
+        if !h_out.is_null() && h_out != INVALID_HANDLE_VALUE {
+            let mut csbi = CONSOLE_SCREEN_BUFFER_INFO::default();
+            if GetConsoleScreenBufferInfo(h_out, &mut csbi) != 0 {
+                let cols = (csbi.srWindow.Right - csbi.srWindow.Left + 1) as isize;
+                let rows = (csbi.srWindow.Bottom - csbi.srWindow.Top + 1) as isize;
+                if cols > 20 && rows > 8 {
+                    return (cols as usize, rows as usize);
+                }
+            }
+        }
+    }
     (100, 30)
+}
+
+enum MonitKey {
+    Quit,
+    Up,
+    Down,
+    Restart,
+    Stop,
+    Flush,
+}
+
+#[cfg(unix)]
+fn poll_monit_key(timeout_ms: i32) -> Option<MonitKey> {
+    let mut pfd = libc::pollfd {
+        fd: libc::STDIN_FILENO,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+    let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+    if rc > 0 && (pfd.revents & libc::POLLIN) != 0 {
+        let mut kbuf = [0u8; 8];
+        let n = unsafe {
+            libc::read(
+                libc::STDIN_FILENO,
+                kbuf.as_mut_ptr() as *mut libc::c_void,
+                kbuf.len(),
+            )
+        };
+        if n > 0 {
+            let slice = &kbuf[..n as usize];
+            if slice[0] == b'q' || slice[0] == b'Q' || slice[0] == 3 {
+                return Some(MonitKey::Quit);
+            } else if slice == b"\x1b[A" || slice[0] == b'k' {
+                return Some(MonitKey::Up);
+            } else if slice == b"\x1b[B" || slice[0] == b'j' {
+                return Some(MonitKey::Down);
+            } else if slice[0] == b'r' {
+                return Some(MonitKey::Restart);
+            } else if slice[0] == b's' {
+                return Some(MonitKey::Stop);
+            } else if slice[0] == b'f' {
+                return Some(MonitKey::Flush);
+            }
+        }
+    }
+    None
+}
+
+#[cfg(windows)]
+fn poll_monit_key(timeout_ms: i32) -> Option<MonitKey> {
+    use crate::win32::{
+        GetNumberOfConsoleInputEvents, GetStdHandle, ReadConsoleInputW, WaitForSingleObject, DWORD,
+        INPUT_RECORD, KEY_EVENT, STD_INPUT_HANDLE, VK_DOWN, VK_ESCAPE, VK_UP,
+    };
+    unsafe {
+        let h_in = GetStdHandle(STD_INPUT_HANDLE);
+        if WaitForSingleObject(h_in, timeout_ms.max(0) as DWORD) != 0 {
+            return None;
+        }
+        let mut avail: DWORD = 0;
+        while GetNumberOfConsoleInputEvents(h_in, &mut avail) != 0 && avail > 0 {
+            let mut rec = INPUT_RECORD::default();
+            let mut read_cnt: DWORD = 0;
+            if ReadConsoleInputW(h_in, &mut rec, 1, &mut read_cnt) == 0 || read_cnt == 0 {
+                break;
+            }
+            if rec.EventType == KEY_EVENT && rec.KeyEvent.bKeyDown != 0 {
+                let vk = rec.KeyEvent.wVirtualKeyCode;
+                let ch = rec.KeyEvent.UnicodeChar;
+                if vk == VK_ESCAPE || ch == b'q' as u16 || ch == b'Q' as u16 || ch == 3 {
+                    return Some(MonitKey::Quit);
+                } else if vk == VK_UP || ch == b'k' as u16 {
+                    return Some(MonitKey::Up);
+                } else if vk == VK_DOWN || ch == b'j' as u16 {
+                    return Some(MonitKey::Down);
+                } else if ch == b'r' as u16 || ch == b'R' as u16 {
+                    return Some(MonitKey::Restart);
+                } else if ch == b's' as u16 || ch == b'S' as u16 {
+                    return Some(MonitKey::Stop);
+                } else if ch == b'f' as u16 || ch == b'F' as u16 {
+                    return Some(MonitKey::Flush);
+                }
+            }
+        }
+    }
+    None
 }
 
 pub fn run_monit_tui(paths: &PmPaths) -> Result<(), String> {
@@ -592,32 +790,16 @@ pub fn run_monit_tui(paths: &PmPaths) -> Result<(), String> {
         render_monit_frame(&procs, selected, stats.as_ref(), &status_banner);
 
         // Poll stdin for 800ms -> zero busy-spin, instant keyboard response!
-        let mut pfd = libc::pollfd {
-            fd: libc::STDIN_FILENO,
-            events: libc::POLLIN,
-            revents: 0,
-        };
-        let rc = unsafe { libc::poll(&mut pfd, 1, 800) };
-        if rc > 0 && (pfd.revents & libc::POLLIN) != 0 {
-            let mut kbuf = [0u8; 8];
-            let n = unsafe {
-                libc::read(
-                    libc::STDIN_FILENO,
-                    kbuf.as_mut_ptr() as *mut libc::c_void,
-                    kbuf.len(),
-                )
-            };
-            if n > 0 {
-                let slice = &kbuf[..n as usize];
-                if slice[0] == b'q' || slice[0] == b'Q' || slice[0] == 3 {
-                    break;
-                } else if slice == b"\x1b[A" || slice[0] == b'k' {
-                    selected = selected.saturating_sub(1);
-                } else if slice == b"\x1b[B" || slice[0] == b'j' {
+        if let Some(key) = poll_monit_key(800) {
+            match key {
+                MonitKey::Quit => break,
+                MonitKey::Up => selected = selected.saturating_sub(1),
+                MonitKey::Down => {
                     if !procs.is_empty() {
                         selected = (selected + 1).min(procs.len() - 1);
                     }
-                } else if slice[0] == b'r' {
+                }
+                MonitKey::Restart => {
                     if let Some(p) = procs.get(selected) {
                         let _ = rpc_call(
                             paths,
@@ -631,7 +813,8 @@ pub fn run_monit_tui(paths: &PmPaths) -> Result<(), String> {
                         );
                         status_banner = format!("Restarted [{}] {}", p.pm_id, p.name);
                     }
-                } else if slice[0] == b's' {
+                }
+                MonitKey::Stop => {
                     if let Some(p) = procs.get(selected) {
                         let _ = rpc_call(
                             paths,
@@ -642,7 +825,8 @@ pub fn run_monit_tui(paths: &PmPaths) -> Result<(), String> {
                         );
                         status_banner = format!("Stopped [{}] {}", p.pm_id, p.name);
                     }
-                } else if slice[0] == b'f' {
+                }
+                MonitKey::Flush => {
                     if let Some(p) = procs.get(selected) {
                         let _ = rpc_call(
                             paths,

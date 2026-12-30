@@ -7,23 +7,39 @@ use std::path::{Path, PathBuf};
 
 /// Formats the current local timestamp for `--time` / `log_date_format` and rotated filenames.
 pub fn local_timestamp_str(for_filename: bool) -> String {
-    unsafe {
+    #[cfg(unix)]
+    let (year, mon, day, hour, min, sec) = unsafe {
         let now = libc::time(std::ptr::null_mut());
         let mut tm: libc::tm = std::mem::zeroed();
         if libc::localtime_r(&now, &mut tm).is_null() {
             return "1970-01-01_00-00-00".to_string();
         }
-        let year = tm.tm_year + 1900;
-        let mon = tm.tm_mon + 1;
-        let day = tm.tm_mday;
-        let hour = tm.tm_hour;
-        let min = tm.tm_min;
-        let sec = tm.tm_sec;
-        if for_filename {
-            format!("{year:04}-{mon:02}-{day:02}_{hour:02}-{min:02}-{sec:02}")
-        } else {
-            format!("{year:04}-{mon:02}-{day:02}T{hour:02}:{min:02}:{sec:02}")
-        }
+        (
+            tm.tm_year + 1900,
+            tm.tm_mon + 1,
+            tm.tm_mday,
+            tm.tm_hour,
+            tm.tm_min,
+            tm.tm_sec,
+        )
+    };
+    #[cfg(windows)]
+    let (year, mon, day, hour, min, sec) = unsafe {
+        let mut st = crate::win32::SYSTEMTIME::default();
+        crate::win32::GetLocalTime(&mut st);
+        (
+            st.wYear as i32,
+            st.wMonth as i32,
+            st.wDay as i32,
+            st.wHour as i32,
+            st.wMinute as i32,
+            st.wSecond as i32,
+        )
+    };
+    if for_filename {
+        format!("{year:04}-{mon:02}-{day:02}_{hour:02}-{min:02}-{sec:02}")
+    } else {
+        format!("{year:04}-{mon:02}-{day:02}T{hour:02}:{min:02}:{sec:02}")
     }
 }
 
@@ -34,7 +50,7 @@ pub fn rotate_logs_if_needed(log_files: &[PathBuf], settings: &LogRotateSettings
         return;
     }
     for log_path in log_files {
-        if log_path == Path::new("/dev/null") || !log_path.is_file() {
+        if crate::paths::is_null_device(log_path) || !log_path.is_file() {
             continue;
         }
         let Ok(meta) = fs::metadata(log_path) else {

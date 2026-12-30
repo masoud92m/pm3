@@ -265,8 +265,12 @@ pub fn create_portable_backup(
     }
 
     let hostname = fs::read_to_string("/etc/hostname")
+        .ok()
         .map(|s| s.trim().to_string())
-        .unwrap_or_else(|_| "localhost".to_string());
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("HOSTNAME").ok().filter(|s| !s.is_empty()))
+        .or_else(|| std::env::var("COMPUTERNAME").ok().filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| "localhost".to_string());
 
     let bundle = PortableBackupBundle {
         format: "pm3-portable-backup-v1".to_string(),

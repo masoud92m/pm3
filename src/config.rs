@@ -151,6 +151,16 @@ fn extract_from_package_json(pkg: &Value, base_dir: &Path) -> Result<Value, Stri
         .and_then(|s| s.get("start"))
         .and_then(Value::as_str)
     {
+        if cfg!(windows) {
+            return Ok(serde_json::json!({
+                "apps": [{
+                    "name": name,
+                    "script": "cmd.exe",
+                    "interpreter": "none",
+                    "args": ["/C", start_cmd]
+                }]
+            }));
+        }
         return Ok(serde_json::json!({
             "apps": [{
                 "name": name,
@@ -450,8 +460,8 @@ pub fn parse_app_value(val: &Value, base_dir: &Path) -> Result<AppSpec, String> 
         .or_else(|| obj.get("pm_out_log_path"))
         .and_then(Value::as_str)
     {
-        if p == "/dev/null" || p.eq_ignore_ascii_case("NULL") {
-            spec.out_log_path = Some(PathBuf::from("/dev/null"));
+        if p == "/dev/null" || p.eq_ignore_ascii_case("NULL") || p.eq_ignore_ascii_case("NUL") {
+            spec.out_log_path = Some(PathBuf::from(if cfg!(windows) { "NUL" } else { "/dev/null" }));
         } else {
             spec.out_log_path = Some(resolve_against(&spec.cwd, p));
         }
@@ -462,8 +472,8 @@ pub fn parse_app_value(val: &Value, base_dir: &Path) -> Result<AppSpec, String> 
         .or_else(|| obj.get("pm_err_log_path"))
         .and_then(Value::as_str)
     {
-        if p == "/dev/null" || p.eq_ignore_ascii_case("NULL") {
-            spec.err_log_path = Some(PathBuf::from("/dev/null"));
+        if p == "/dev/null" || p.eq_ignore_ascii_case("NULL") || p.eq_ignore_ascii_case("NUL") {
+            spec.err_log_path = Some(PathBuf::from(if cfg!(windows) { "NUL" } else { "/dev/null" }));
         } else {
             spec.err_log_path = Some(resolve_against(&spec.cwd, p));
         }
@@ -727,8 +737,8 @@ fn is_core_mapped_pm2_key(k: &str) -> bool {
 }
 
 fn resolve_against(base: &Path, raw: &str) -> PathBuf {
-    if let Some(rest) = raw.strip_prefix("~/") {
-        if let Ok(home) = env::var("HOME") {
+    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\")) {
+        if let Ok(home) = env::var("HOME").or_else(|_| env::var("USERPROFILE")) {
             return PathBuf::from(home).join(rest);
         }
     }
@@ -1232,7 +1242,7 @@ impl<'a> JsObjParser<'a> {
                         if joined.as_os_str().is_empty() {
                             joined = PathBuf::from(s);
                         } else {
-                            joined = joined.join(s.trim_start_matches('/'));
+                            joined = joined.join(s.trim_start_matches('/').trim_start_matches('\\'));
                         }
                     }
                     let _ = self.eat_byte(b',');
@@ -1628,22 +1638,40 @@ pub fn resolve_interpreter(script: &str, requested: &str, cwd: &Path) -> (String
             }
         }
         "py" => {
-            if which_in_path("python3").is_some() {
+            if cfg!(windows) {
+                if which_in_path("python").is_some() {
+                    ("python".to_string(), true)
+                } else {
+                    ("python3".to_string(), true)
+                }
+            } else if which_in_path("python3").is_some() {
                 ("python3".to_string(), true)
             } else {
                 ("python".to_string(), true)
             }
         }
         "sh" | "bash" => ("bash".to_string(), true),
+        "bat" | "cmd" if cfg!(windows) => ("cmd_batch".to_string(), false),
+        "ps1" => {
+            if which_in_path("pwsh").is_some() {
+                ("pwsh".to_string(), true)
+            } else {
+                ("powershell".to_string(), true)
+            }
+        }
         "rb" => ("ruby".to_string(), true),
         "php" => ("php".to_string(), true),
         "pl" => ("perl".to_string(), true),
         "lua" => ("lua".to_string(), true),
         _ => {
-            // Check if file exists and has `#!` shebang or ELF/Mach-O binary header
+            // Check if file exists and has `#!` shebang or ELF/Mach-O/PE binary header
             if script_path.is_file() {
                 ("none".to_string(), false)
-            } else if script.contains(' ') || script.contains('|') || script.contains("&&") {
+            } else if script.contains(' ')
+                || script.contains('|')
+                || script.contains("&&")
+                || (cfg!(windows) && script.contains('&'))
+            {
                 // Command string like `pm3 start "./frpc -c frpc.toml" --name frpc`
                 ("sh_inline".to_string(), false)
             } else {
@@ -1654,15 +1682,38 @@ pub fn resolve_interpreter(script: &str, requested: &str, cwd: &Path) -> (String
 }
 
 pub fn which_in_path(bin: &str) -> Option<PathBuf> {
-    if bin.contains('/') {
-        let p = PathBuf::from(bin);
-        return p.is_file().then_some(p);
+    #[cfg(windows)]
+    let exts: Vec<String> = env::var("PATHEXT")
+        .unwrap_or_else(|_| ".EXE;.CMD;.BAT;.COM".to_string())
+        .split(';')
+        .filter(|e| !e.trim().is_empty())
+        .map(|e| e.trim().to_ascii_lowercase())
+        .collect();
+
+    let check_candidate = |base: PathBuf| -> Option<PathBuf> {
+        if base.is_file() {
+            return Some(base);
+        }
+        #[cfg(windows)]
+        {
+            let base_str = base.to_string_lossy();
+            for ext in &exts {
+                let with_ext = PathBuf::from(format!("{base_str}{ext}"));
+                if with_ext.is_file() {
+                    return Some(with_ext);
+                }
+            }
+        }
+        None
+    };
+
+    if bin.contains('/') || bin.contains('\\') || Path::new(bin).is_absolute() {
+        return check_candidate(PathBuf::from(bin));
     }
     let path_var = env::var_os("PATH")?;
     for dir in env::split_paths(&path_var) {
-        let candidate = dir.join(bin);
-        if candidate.is_file() {
-            return Some(candidate);
+        if let Some(found) = check_candidate(dir.join(bin)) {
+            return Some(found);
         }
     }
     None

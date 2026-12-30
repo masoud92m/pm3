@@ -3,6 +3,7 @@ use crate::daemon::rpc_call;
 use crate::metrics::is_pid_alive;
 use crate::model::{format_bytes, DeployEnvConfig, RpcRequest, RpcResponse};
 use crate::paths::{write_atomic, PmPaths};
+use crate::supervisor::{send_signal_to_proc, SIG_DEFAULT_GRACEFUL, SIG_FORCE_KILL};
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -120,9 +121,10 @@ RUST_LOG = "info"
 }
 
 // ============================================================================
-// 2. Startup Service Generator (`systemd` system & `--user`, `openrc`, `launchd`)
+// 2. Startup Service Generator (`systemd`, `openrc`, `launchd`, `windows`)
 // ============================================================================
 
+#[cfg(unix)]
 fn lookup_user_home(user: &str) -> Option<PathBuf> {
     if let Ok(cuser) = std::ffi::CString::new(user) {
         unsafe {
@@ -140,6 +142,31 @@ fn lookup_user_home(user: &str) -> Option<PathBuf> {
     None
 }
 
+#[cfg(windows)]
+fn lookup_user_home(_user: &str) -> Option<PathBuf> {
+    env::var("USERPROFILE")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
+
+#[cfg(unix)]
+fn is_root_or_admin() -> bool {
+    unsafe { libc::geteuid() == 0 }
+}
+
+#[cfg(windows)]
+fn is_root_or_admin() -> bool {
+    // Fast check: `net session` succeeds (exit 0) iff current token has Administrator elevation
+    Command::new("net")
+        .arg("session")
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
 pub fn setup_startup(
     platform: Option<&str>,
     target_user: Option<&str>,
@@ -152,18 +179,26 @@ pub fn setup_startup(
         .map(String::from)
         .or_else(|| env::var("SUDO_USER").ok().filter(|s| !s.is_empty()))
         .or_else(|| env::var("USER").ok().filter(|s| !s.is_empty()))
-        .unwrap_or_else(|| "root".to_string());
+        .or_else(|| env::var("USERNAME").ok().filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| {
+            if cfg!(windows) {
+                "user".to_string()
+            } else {
+                "root".to_string()
+            }
+        });
     let home_dir = home_override
         .map(PathBuf::from)
         .or_else(|| lookup_user_home(&user))
-        .or_else(|| {
-            if user == "root" {
-                Some(PathBuf::from("/root"))
+        .unwrap_or_else(|| {
+            if cfg!(windows) {
+                PathBuf::from(format!("C:\\Users\\{user}"))
+            } else if user == "root" {
+                PathBuf::from("/root")
             } else {
-                Some(PathBuf::from(format!("/home/{user}")))
+                PathBuf::from(format!("/home/{user}"))
             }
-        })
-        .unwrap();
+        });
     let pm_home_buf = env::var("PM3_HOME")
         .ok()
         .filter(|s| !s.is_empty())
@@ -177,6 +212,9 @@ pub fn setup_startup(
         .unwrap_or_else(detect_init_system);
 
     match detected.as_str() {
+        "windows" | "win32" | "schtasks" => {
+            setup_windows_startup(&exe, &user, &pm_home_buf, user_mode)
+        }
         "launchd" | "darwin" | "macos" => {
             let plist_dir = home_dir.join("Library/LaunchAgents");
             let plist_path = plist_dir.join("io.pm3.daemon.plist");
@@ -241,8 +279,9 @@ stop() {{
                 exe = exe.display()
             );
             let target = PathBuf::from(format!("/etc/init.d/pm3-{user}"));
-            if unsafe { libc::geteuid() } == 0 {
+            if is_root_or_admin() {
                 write_atomic(&target, script.as_bytes()).map_err(|e| e.to_string())?;
+                #[cfg(unix)]
                 unsafe {
                     if let Ok(cs) = std::ffi::CString::new(target.to_string_lossy().as_bytes()) {
                         libc::chmod(cs.as_ptr(), 0o755);
@@ -251,7 +290,10 @@ stop() {{
                 let _ = Command::new("rc-update")
                     .args(["add", &format!("pm3-{user}"), "default"])
                     .status();
-                Ok(format!("[PM3] Installed & enabled OpenRC service {}", target.display()))
+                Ok(format!(
+                    "[PM3] Installed & enabled OpenRC service {}",
+                    target.display()
+                ))
             } else {
                 Ok(format!(
                     "[PM3] To configure OpenRC startup, run with sudo:\n  sudo {} startup openrc -u {user} --hp {}",
@@ -268,7 +310,7 @@ stop() {{
                 format!(
                     r#"[Unit]
 Description=PM3 Rust Process Manager
-Documentation=https://github.com/pm3-rs/pm3
+Documentation=https://github.com/masoud92m/pm3
 After=network.target
 
 [Service]
@@ -330,7 +372,7 @@ WantedBy=multi-user.target
                     "[PM3] Installed & enabled rootless systemd user unit: {}\nTip: run `pm3 save` to freeze current process list for boot resurrection.",
                     unit_path.display()
                 ))
-            } else if unsafe { libc::geteuid() } == 0 {
+            } else if is_root_or_admin() {
                 let service_name = format!("pm3-{user}.service");
                 let unit_path = PathBuf::from("/etc/systemd/system").join(&service_name);
                 write_atomic(&unit_path, unit.as_bytes()).map_err(|e| e.to_string())?;
@@ -354,12 +396,148 @@ WantedBy=multi-user.target
     }
 }
 
+fn setup_windows_startup(
+    exe: &Path,
+    user: &str,
+    pm_home: &Path,
+    user_mode: bool,
+) -> Result<String, String> {
+    let exe_str = exe.display().to_string();
+    let pm_home_str = pm_home.display().to_string();
+    let task_name = format!("PM3-{user}");
+
+    // Hidden VBS launcher inside ~/.pm2 so boot/logon resurrection never flashes a console window!
+    let _ = fs::create_dir_all(pm_home);
+    let vbs_path = pm_home.join("pm3-startup.vbs");
+    let vbs_script = format!(
+        "Set sh = CreateObject(\"WScript.Shell\")\r\n\
+         Set env = sh.Environment(\"PROCESS\")\r\n\
+         env(\"PM2_HOME\") = \"{}\"\r\n\
+         sh.Run \"\"\"{}\"\" resurrect\", 0, False\r\n",
+        pm_home_str.replace('"', "\"\""),
+        exe_str.replace('"', "\"\"")
+    );
+    write_atomic(&vbs_path, vbs_script.as_bytes()).map_err(|e| e.to_string())?;
+    let wscript_cmd = format!("wscript.exe //B //Nologo \"{}\"", vbs_path.display());
+
+    if !user_mode && is_root_or_admin() {
+        let ok = Command::new("schtasks")
+            .args([
+                "/Create",
+                "/TN",
+                &task_name,
+                "/TR",
+                &wscript_cmd,
+                "/SC",
+                "ONLOGON",
+                "/RL",
+                "HIGHEST",
+                "/F",
+            ])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ok {
+            return Ok(format!(
+                "[PM3] Installed Windows Scheduled Task '{task_name}' (elevated ONLOGON).\nTip: run `pm3 save` to freeze current process list for resurrection."
+            ));
+        }
+    }
+
+    // Rootless user startup: try Scheduled Task first, then HKCU\...\Run registry entry
+    let schtasks_ok = Command::new("schtasks")
+        .args([
+            "/Create",
+            "/TN",
+            &task_name,
+            "/TR",
+            &wscript_cmd,
+            "/SC",
+            "ONLOGON",
+            "/F",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+
+    if schtasks_ok {
+        return Ok(format!(
+            "[PM3] Installed Windows user startup Scheduled Task '{task_name}'.\nTip: run `pm3 save` to freeze current process list for logon resurrection."
+        ));
+    }
+
+    let reg_ok = Command::new("reg")
+        .args([
+            "add",
+            r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+            "/v",
+            "PM3",
+            "/t",
+            "REG_SZ",
+            "/d",
+            &wscript_cmd,
+            "/f",
+        ])
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+
+    if reg_ok {
+        Ok(format!(
+            "[PM3] Registered Windows user logon startup in HKCU\\...\\Run (launcher: {}).\nTip: run `pm3 save` to freeze current process list.",
+            vbs_path.display()
+        ))
+    } else {
+        Err("Failed registering Windows startup task or HKCU Run entry".to_string())
+    }
+}
+
 pub fn remove_startup(user_mode: bool, target_user: Option<&str>) -> Result<String, String> {
     let user = target_user
         .map(String::from)
         .or_else(|| env::var("SUDO_USER").ok())
         .or_else(|| env::var("USER").ok())
-        .unwrap_or_else(|| "root".to_string());
+        .or_else(|| env::var("USERNAME").ok())
+        .unwrap_or_else(|| {
+            if cfg!(windows) {
+                "user".to_string()
+            } else {
+                "root".to_string()
+            }
+        });
+
+    if cfg!(windows) {
+        let task_name = format!("PM3-{user}");
+        let _ = Command::new("schtasks")
+            .args(["/Delete", "/TN", &task_name, "/F"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        let _ = Command::new("schtasks")
+            .args(["/Delete", "/TN", "PM3", "/F"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        let _ = Command::new("reg")
+            .args([
+                "delete",
+                r"HKCU\Software\Microsoft\Windows\CurrentVersion\Run",
+                "/v",
+                "PM3",
+                "/f",
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+        let paths = PmPaths::resolve();
+        let _ = fs::remove_file(paths.home.join("pm3-startup.vbs"));
+        return Ok(format!(
+            "[PM3] Removed Windows startup entries for '{user}'"
+        ));
+    }
+
     if user_mode {
         let home = env::var("HOME").unwrap_or_default();
         let unit = PathBuf::from(home).join(".config/systemd/user/pm3.service");
@@ -374,7 +552,7 @@ pub fn remove_startup(user_mode: bool, target_user: Option<&str>) -> Result<Stri
     }
     let service_name = format!("pm3-{user}.service");
     let sys_path = PathBuf::from("/etc/systemd/system").join(&service_name);
-    if unsafe { libc::geteuid() } == 0 {
+    if is_root_or_admin() {
         let _ = Command::new("systemctl")
             .args(["disable", &service_name])
             .status();
@@ -390,7 +568,9 @@ pub fn remove_startup(user_mode: bool, target_user: Option<&str>) -> Result<Stri
 }
 
 fn detect_init_system() -> String {
-    if cfg!(target_os = "macos") {
+    if cfg!(windows) {
+        "windows".to_string()
+    } else if cfg!(target_os = "macos") {
         "launchd".to_string()
     } else if Path::new("/run/systemd/system").exists() {
         "systemd".to_string()
@@ -401,8 +581,14 @@ fn detect_init_system() -> String {
     }
 }
 
-/// Generates `/etc/logrotate.d/pm3` rule or prints instructions.
+/// Generates `/etc/logrotate.d/pm3` rule on Unix or prints built-in rotator instructions on Windows.
 pub fn generate_system_logrotate(paths: &PmPaths) -> Result<String, String> {
+    if cfg!(windows) {
+        return Ok(format!(
+            "[PM3] PM3 includes a built-in zero-RAM Gzip log rotator on Windows configured via `{}`.\nExample:\n  pm3 set pm2-logrotate:max_size 20M\n  pm3 set pm2-logrotate:retain 15\n  pm3 set pm2-logrotate:compress true",
+            paths.module_conf_file.display()
+        ));
+    }
     let conf = format!(
         r#"{}/*.log {}/pm3.log {}/pm2.log {{
     su {} {}
@@ -425,9 +611,12 @@ pub fn generate_system_logrotate(paths: &PmPaths) -> Result<String, String> {
         env::var("USER").unwrap_or_else(|_| "root".into()),
     );
     let target = Path::new("/etc/logrotate.d/pm3");
-    if unsafe { libc::geteuid() } == 0 {
+    if is_root_or_admin() {
         write_atomic(target, conf.as_bytes()).map_err(|e| e.to_string())?;
-        Ok(format!("[PM3] Installed system logrotate rule at {}", target.display()))
+        Ok(format!(
+            "[PM3] Installed system logrotate rule at {}",
+            target.display()
+        ))
     } else {
         Ok(format!(
             "[PM3] Note: PM3 already includes a built-in zero-RAM log rotator configured via `~/.pm2/module_conf.json` (`pm3 set pm2-logrotate:max_size 10M`).\nIf you also want `/etc/logrotate.d/pm3`, run with sudo or write:\n\n{conf}"
@@ -461,10 +650,17 @@ pub fn execute_deploy(
     if let Some(ref local_cmd) = cfg.pre_deploy_local {
         if !local_cmd.trim().is_empty() && (action == "update" || action.is_empty()) {
             println!("--> Executing pre-deploy-local: {local_cmd}");
-            let st = Command::new("/bin/sh")
-                .args(["-c", local_cmd])
-                .status()
-                .map_err(|e| e.to_string())?;
+            let st = if cfg!(windows) {
+                Command::new("cmd.exe")
+                    .args(["/C", local_cmd])
+                    .status()
+                    .map_err(|e| e.to_string())?
+            } else {
+                Command::new("/bin/sh")
+                    .args(["-c", local_cmd])
+                    .status()
+                    .map_err(|e| e.to_string())?
+            };
             if !st.success() {
                 return Err("pre-deploy-local failed".to_string());
             }
@@ -566,10 +762,20 @@ pub fn takeover_from_pm2(paths: &PmPaths, stop_pm2: bool) -> Result<String, Stri
     if let Some(pid) = pm2_pid {
         if stop_pm2 {
             println!("[PM3] Detected running Node PM2 daemon (PID {pid}); saving & stopping PM2...");
-            let _ = Command::new("pm2").arg("save").status();
-            if Command::new("pm2").arg("kill").status().is_err() {
-                unsafe {
-                    libc::kill(pid as libc::pid_t, libc::SIGTERM);
+            if cfg!(windows) {
+                let _ = Command::new("cmd.exe").args(["/C", "pm2 save"]).status();
+                let killed = Command::new("cmd.exe")
+                    .args(["/C", "pm2 kill"])
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                if !killed {
+                    send_signal_to_proc(pid, SIG_FORCE_KILL, true);
+                }
+            } else {
+                let _ = Command::new("pm2").arg("save").status();
+                if Command::new("pm2").arg("kill").status().is_err() {
+                    send_signal_to_proc(pid, SIG_DEFAULT_GRACEFUL, false);
                 }
             }
         } else {
@@ -660,11 +866,11 @@ pub fn print_diagnostic_report(paths: &PmPaths) {
 }
 
 // ============================================================================
-// 5. Shell Autocompletion Generator (`bash`, `zsh`, `fish`)
+// 5. Shell Autocompletion Generator (`fish`, `zsh`, `bash`, `powershell`)
 // ============================================================================
 
 pub fn generate_shell_completion(shell: &str) -> Result<String, String> {
-    let cmds = "start stop restart reload gracefulReload delete scale reset sendSignal list ls status jlist prettylist describe show env pid id monit logs flush reloadLogs save dump resurrect cleardump backup takeover startup unstartup logrotate deploy init ecosystem serve set get conf unset ping report update kill completion";
+    let cmds = "start stop restart reload gracefulReload delete scale reset sendSignal list ls status jlist prettylist describe show env pid id monit logs flush reloadLogs save dump resurrect cleardump backup takeover startup unstartup logrotate deploy init ecosystem serve set get conf unset ping report update self-update upgrade kill completion";
     match shell.to_ascii_lowercase().as_str() {
         "fish" => Ok(format!(
             r#"# Fish shell completion for pm3
@@ -707,8 +913,28 @@ _pm3_completions() {{
 complete -F _pm3_completions pm3
 "#
         )),
+        "powershell" | "pwsh" | "ps1" => {
+            let quoted = cmds
+                .split_whitespace()
+                .map(|c| format!("'{c}'"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            Ok(format!(
+                r#"# PowerShell completion for pm3 (add to $PROFILE)
+Register-ArgumentCompleter -Native -CommandName pm3, pm3.exe -ScriptBlock {{
+    param($wordToComplete, $commandAst, $cursorPosition)
+    $subcommands = @({quoted})
+    if ($commandAst.CommandElements.Count -le 2) {{
+        $subcommands | Where-Object {{ $_ -like "$wordToComplete*" }} | ForEach-Object {{
+            [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
+        }}
+    }}
+}}
+"#
+            ))
+        }
         other => Err(format!(
-            "Unsupported shell '{other}' (expected fish, zsh, or bash)"
+            "Unsupported shell '{other}' (expected fish, zsh, bash, or powershell)"
         )),
     }
 }

@@ -4,14 +4,27 @@ use crate::cron_watch::{CronSchedule, FileWatcher};
 use crate::logrotate::{rotate_logs_if_needed, spawn_formatted_log_pump};
 use crate::metrics::{is_pid_alive, MetricsTracker};
 use crate::model::{AppSpec, ExecMode, ProcInfo, ProcMonit, ProcStatus};
-use crate::paths::{now_epoch_ms, write_atomic, PmPaths};
+use crate::paths::{is_null_device, now_epoch_ms, write_atomic, PmPaths};
 use serde_json::{Map, Value};
 use std::collections::{BTreeMap, HashSet};
 use std::env;
 use std::fs::{self, File, OpenOptions};
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+
+#[cfg(unix)]
+pub const SIG_DEFAULT_GRACEFUL: i32 = libc::SIGINT;
+#[cfg(unix)]
+pub const SIG_FORCE_KILL: i32 = libc::SIGKILL;
+
+#[cfg(windows)]
+pub const SIG_DEFAULT_GRACEFUL: i32 = 2;
+#[cfg(windows)]
+pub const SIG_FORCE_KILL: i32 = 9;
 
 pub struct ManagedProcess {
     pub pm_id: u32,
@@ -177,20 +190,43 @@ impl Supervisor {
         let (interp, uses_interp) = resolve_interpreter(&spec.script, &spec.interpreter, &spec.cwd);
         let (resolved_interpreter, resolved_exec_path, resolved_args) =
             if interp == "sh_inline" {
-                let sh = if Path::new("/usr/bin/bash").is_file() {
-                    "/usr/bin/bash".to_string()
-                } else {
-                    "/bin/sh".to_string()
-                };
                 let full_cmd = if spec.args.is_empty() {
                     spec.script.clone()
                 } else {
                     format!("{} {}", spec.script, spec.args.join(" "))
                 };
-                ("none".to_string(), sh, vec!["-c".to_string(), full_cmd])
+                if cfg!(windows) {
+                    (
+                        "none".to_string(),
+                        "cmd.exe".to_string(),
+                        vec!["/C".to_string(), full_cmd],
+                    )
+                } else {
+                    let sh = if Path::new("/usr/bin/bash").is_file() {
+                        "/usr/bin/bash".to_string()
+                    } else {
+                        "/bin/sh".to_string()
+                    };
+                    ("none".to_string(), sh, vec!["-c".to_string(), full_cmd])
+                }
+            } else if interp == "cmd_batch" {
+                let script_path = resolve_script_path(&spec.script, &spec.cwd);
+                let mut args = vec!["/C".to_string(), script_path];
+                args.extend(spec.args.iter().cloned());
+                ("none".to_string(), "cmd.exe".to_string(), args)
             } else if uses_interp {
                 let script_path = resolve_script_path(&spec.script, &spec.cwd);
-                (interp, script_path, spec.args.clone())
+                let final_interp = if cfg!(windows)
+                    && !interp.contains('\\')
+                    && !interp.contains('/')
+                {
+                    crate::config::which_in_path(&interp)
+                        .map(|p| p.to_string_lossy().into_owned())
+                        .unwrap_or(interp)
+                } else {
+                    interp
+                };
+                (final_interp, script_path, spec.args.clone())
             } else {
                 // Direct executable or shell with `-c` (like PM2 dump.pm2 `pm_exec_path: "/usr/bin/bash"`, `args: ["-c", "..."]`)
                 let exec_path = if spec.script.contains(' ') && spec.args.is_empty() {
@@ -243,7 +279,14 @@ impl Supervisor {
             .clone()
             .or_else(|| env::var("USER").ok())
             .or_else(|| env::var("LOGNAME").ok())
-            .unwrap_or_else(|| "root".to_string());
+            .or_else(|| env::var("USERNAME").ok())
+            .unwrap_or_else(|| {
+                if cfg!(windows) {
+                    "user".to_string()
+                } else {
+                    "root".to_string()
+                }
+            });
 
         let cron_schedule = spec
             .cron_restart
@@ -321,6 +364,21 @@ impl Supervisor {
 
         let (program, full_args) = if mp.resolved_interpreter != "none" {
             let mut a = mp.spec.interpreter_args.clone();
+            let interp_stem = Path::new(&mp.resolved_interpreter)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if (interp_stem == "powershell" || interp_stem == "pwsh")
+                && !a.iter().any(|f| f.eq_ignore_ascii_case("-File"))
+            {
+                a.extend([
+                    "-NoProfile".to_string(),
+                    "-ExecutionPolicy".to_string(),
+                    "Bypass".to_string(),
+                    "-File".to_string(),
+                ]);
+            }
             a.push(mp.resolved_exec_path.clone());
             a.extend(mp.resolved_args.iter().cloned());
             (mp.resolved_interpreter.clone(), a)
@@ -363,31 +421,63 @@ impl Supervisor {
             cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
         } else {
             // Zero-CPU direct kernel O_APPEND redirection!
-            let out_f = open_append_file(&mp.out_log_path)
-                .map_err(|e| format!("Cannot open {}: {e}", mp.out_log_path.display()))?;
-            let err_f = open_append_file(&mp.err_log_path)
-                .map_err(|e| format!("Cannot open {}: {e}", mp.err_log_path.display()))?;
-            cmd.stdout(Stdio::from(out_f)).stderr(Stdio::from(err_f));
+            let out_null = is_null_device(&mp.out_log_path);
+            let err_null = is_null_device(&mp.err_log_path);
+            if out_null && err_null {
+                cmd.stdout(Stdio::null()).stderr(Stdio::null());
+            } else if !out_null && mp.err_log_path == mp.out_log_path {
+                let out_f = open_append_file(&mp.out_log_path)
+                    .map_err(|e| format!("Cannot open {}: {e}", mp.out_log_path.display()))?;
+                let err_f = out_f
+                    .try_clone()
+                    .map_err(|e| format!("Cannot clone {}: {e}", mp.out_log_path.display()))?;
+                cmd.stdout(Stdio::from(out_f)).stderr(Stdio::from(err_f));
+            } else {
+                if out_null {
+                    cmd.stdout(Stdio::null());
+                } else {
+                    let out_f = open_append_file(&mp.out_log_path)
+                        .map_err(|e| format!("Cannot open {}: {e}", mp.out_log_path.display()))?;
+                    cmd.stdout(Stdio::from(out_f));
+                }
+                if err_null {
+                    cmd.stderr(Stdio::null());
+                } else {
+                    let err_f = open_append_file(&mp.err_log_path)
+                        .map_err(|e| format!("Cannot open {}: {e}", mp.err_log_path.display()))?;
+                    cmd.stderr(Stdio::from(err_f));
+                }
+            }
         }
 
-        let uid_opt = mp.spec.uid;
-        let gid_opt = mp.spec.gid;
-        unsafe {
-            cmd.pre_exec(move || {
-                // Dedicated process group for reliable `treekill` without signaling pm3 daemon
-                libc::setpgid(0, 0);
-                if let Some(gid) = gid_opt {
-                    if libc::setgid(gid) != 0 {
-                        return Err(std::io::Error::last_os_error());
+        #[cfg(unix)]
+        {
+            let uid_opt = mp.spec.uid;
+            let gid_opt = mp.spec.gid;
+            unsafe {
+                cmd.pre_exec(move || {
+                    // Dedicated process group for reliable `treekill` without signaling pm3 daemon
+                    libc::setpgid(0, 0);
+                    if let Some(gid) = gid_opt {
+                        if libc::setgid(gid) != 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
                     }
-                }
-                if let Some(uid) = uid_opt {
-                    if libc::setuid(uid) != 0 {
-                        return Err(std::io::Error::last_os_error());
+                    if let Some(uid) = uid_opt {
+                        if libc::setuid(uid) != 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
                     }
-                }
-                Ok(())
-            });
+                    Ok(())
+                });
+            }
+        }
+
+        #[cfg(windows)]
+        {
+            cmd.creation_flags(
+                crate::win32::CREATE_NEW_PROCESS_GROUP | crate::win32::CREATE_NO_WINDOW,
+            );
         }
 
         let mut child = cmd
@@ -431,15 +521,7 @@ impl Supervisor {
         mp.pending_restart_after_stop = false;
 
         if let Some(ref hook) = mp.spec.post_start_hook {
-            let cwd = mp.spec.cwd.clone();
-            let hook_cmd = hook.clone();
-            let _ = Command::new("/bin/sh")
-                .args(["-c", &hook_cmd])
-                .current_dir(cwd)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn();
+            run_shell_hook(hook, &mp.spec.cwd, false);
         }
 
         Ok(pid)
@@ -486,15 +568,18 @@ impl Supervisor {
         }
 
         if let Some(ref pre) = mp.spec.pre_stop_hook {
-            let _ = Command::new("/bin/sh")
-                .args(["-c", pre])
-                .current_dir(&mp.spec.cwd)
-                .status();
+            run_shell_hook(pre, &mp.spec.cwd, true);
         }
 
         mp.status = ProcStatus::Stopping;
-        let sig = parse_signal_name(&mp.spec.kill_signal).unwrap_or(libc::SIGINT);
-        send_signal_to_proc(mp.pid, sig, mp.spec.treekill);
+        let sig = parse_signal_name(&mp.spec.kill_signal).unwrap_or(SIG_DEFAULT_GRACEFUL);
+        let delivered = send_signal_to_proc(mp.pid, sig, mp.spec.treekill);
+        #[cfg(windows)]
+        if !delivered && sig != SIG_FORCE_KILL {
+            send_signal_to_proc(mp.pid, SIG_FORCE_KILL, mp.spec.treekill);
+        }
+        #[cfg(unix)]
+        let _ = delivered;
         mp.stop_kill_deadline_ms = Some(now_epoch_ms() + mp.spec.kill_timeout_ms);
     }
 
@@ -520,7 +605,7 @@ impl Supervisor {
         }
         if let Some(mp) = self.procs.get(&pm_id) {
             if mp.pid != 0 {
-                send_signal_to_proc(mp.pid, libc::SIGKILL, mp.spec.treekill);
+                send_signal_to_proc(mp.pid, SIG_FORCE_KILL, mp.spec.treekill);
             }
         }
         std::thread::sleep(std::time::Duration::from_millis(10));
@@ -828,7 +913,7 @@ impl Supervisor {
             // 2. Enforce `kill_timeout` escalation (`SIGKILL`) on stuck stopping processes
             if let Some(deadline) = mp.stop_kill_deadline_ms {
                 if now >= deadline && mp.pid != 0 {
-                    send_signal_to_proc(mp.pid, libc::SIGKILL, mp.spec.treekill);
+                    send_signal_to_proc(mp.pid, SIG_FORCE_KILL, mp.spec.treekill);
                     mp.stop_kill_deadline_ms = None;
                 }
             }
@@ -1259,11 +1344,34 @@ impl Supervisor {
         for &id in &ids {
             if let Some(mp) = self.procs.get(&id) {
                 if mp.pid != 0 {
-                    send_signal_to_proc(mp.pid, libc::SIGKILL, mp.spec.treekill);
+                    send_signal_to_proc(mp.pid, SIG_FORCE_KILL, mp.spec.treekill);
                 }
             }
             self.finalize_stopped(id, None);
         }
+    }
+}
+
+fn run_shell_hook(hook_cmd: &str, cwd: &Path, blocking: bool) {
+    let mut cmd = if cfg!(windows) {
+        let mut c = Command::new("cmd.exe");
+        c.args(["/C", hook_cmd]);
+        #[cfg(windows)]
+        c.creation_flags(crate::win32::CREATE_NO_WINDOW);
+        c
+    } else {
+        let mut c = Command::new("/bin/sh");
+        c.args(["-c", hook_cmd]);
+        c
+    };
+    cmd.current_dir(cwd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    if blocking {
+        let _ = cmd.status();
+    } else {
+        let _ = cmd.spawn();
     }
 }
 
@@ -1272,7 +1380,7 @@ fn open_append_file(path: &Path) -> std::io::Result<File> {
 }
 
 fn truncate_file(path: &Path) -> bool {
-    if path == Path::new("/dev/null") || !path.is_file() {
+    if is_null_device(path) || !path.is_file() {
         return false;
     }
     OpenOptions::new()
@@ -1297,6 +1405,7 @@ fn resolve_script_path(script: &str, cwd: &Path) -> String {
     joined.to_string_lossy().into_owned()
 }
 
+#[cfg(unix)]
 pub fn parse_signal_name(sig: &str) -> Option<i32> {
     let s = sig.trim().to_ascii_uppercase();
     if let Ok(num) = s.parse::<i32>() {
@@ -1318,9 +1427,26 @@ pub fn parse_signal_name(sig: &str) -> Option<i32> {
     }
 }
 
-pub fn send_signal_to_proc(pid: u32, sig: i32, treekill: bool) {
+#[cfg(windows)]
+pub fn parse_signal_name(sig: &str) -> Option<i32> {
+    let s = sig.trim().to_ascii_uppercase();
+    if let Ok(num) = s.parse::<i32>() {
+        return Some(num);
+    }
+    let stripped = s.strip_prefix("SIG").unwrap_or(&s);
+    match stripped {
+        "INT" | "TERM" | "HUP" | "QUIT" | "BREAK" | "CTRL_C" | "CTRL_BREAK" => {
+            Some(SIG_DEFAULT_GRACEFUL)
+        }
+        "KILL" => Some(SIG_FORCE_KILL),
+        _ => None,
+    }
+}
+
+#[cfg(unix)]
+pub fn send_signal_to_proc(pid: u32, sig: i32, treekill: bool) -> bool {
     if pid == 0 {
-        return;
+        return false;
     }
     #[cfg(target_os = "linux")]
     if treekill {
@@ -1337,11 +1463,47 @@ pub fn send_signal_to_proc(pid: u32, sig: i32, treekill: bool) {
         if treekill {
             // Signal entire process group created via `setpgid(0, 0)`
             if libc::kill(-(pid as libc::pid_t), sig) != 0 {
-                libc::kill(pid as libc::pid_t, sig);
+                libc::kill(pid as libc::pid_t, sig) == 0
+            } else {
+                true
             }
         } else {
-            libc::kill(pid as libc::pid_t, sig);
+            libc::kill(pid as libc::pid_t, sig) == 0
         }
+    }
+}
+
+#[cfg(windows)]
+pub fn send_signal_to_proc(pid: u32, sig: i32, treekill: bool) -> bool {
+    use crate::win32::{
+        collect_tree_pids_windows, CloseHandle, GenerateConsoleCtrlEvent, OpenProcess,
+        TerminateProcess, CTRL_BREAK_EVENT, PROCESS_TERMINATE,
+    };
+    if pid == 0 {
+        return false;
+    }
+    if sig == SIG_FORCE_KILL {
+        let mut targets = Vec::with_capacity(8);
+        if treekill {
+            collect_tree_pids_windows(pid, &mut targets);
+        } else {
+            targets.push(pid);
+        }
+        let mut any_killed = false;
+        for &cpid in targets.iter().rev() {
+            unsafe {
+                let h = OpenProcess(PROCESS_TERMINATE, 0, cpid);
+                if !h.is_null() {
+                    if TerminateProcess(h, 1) != 0 {
+                        any_killed = true;
+                    }
+                    let _ = CloseHandle(h);
+                }
+            }
+        }
+        any_killed
+    } else {
+        unsafe { GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, pid) != 0 }
     }
 }
 
@@ -1386,7 +1548,7 @@ fn inspect_repo_metadata(cwd: &Path) -> (Option<String>, Option<String>, Option<
 }
 
 fn generate_uuid_v4_like(pm_id: u32, now_ms: u64) -> String {
-    let pid = unsafe { libc::getpid() as u64 };
+    let pid = std::process::id() as u64;
     let a = now_ms.wrapping_mul(6364136223846793005).wrapping_add(pid);
     let b = a
         .rotate_left(29)

@@ -32,6 +32,8 @@ Grab the archive for your platform from the [**Releases page**](https://github.c
 | Linux `ARM64` (100% static `musl`) | `pm3-aarch64-unknown-linux-musl.tar.gz` |
 | macOS Apple Silicon (`M1–M4`) | `pm3-aarch64-apple-darwin.tar.gz` |
 | macOS Intel (`x86_64`) | `pm3-x86_64-apple-darwin.tar.gz` |
+| Windows `x86_64` (static CRT `.exe`) | `pm3-x86_64-pc-windows-msvc.zip` |
+| Windows `ARM64` (static CRT `.exe`) | `pm3-aarch64-pc-windows-msvc.zip` |
 
 #### Linux `x86_64`
 ```bash
@@ -47,8 +49,16 @@ cd pm3-aarch64-unknown-linux-musl
 sudo ./install.sh
 ```
 
+#### Windows `x86_64` (PowerShell)
+```powershell
+Invoke-WebRequest -Uri "https://github.com/masoud92m/pm3/releases/latest/download/pm3-x86_64-pc-windows-msvc.zip" -OutFile pm3.zip
+Expand-Archive pm3.zip -DestinationPath . -Force
+cd .\pm3-x86_64-pc-windows-msvc
+.\install.ps1
+```
+
 #### Verify Checksums (Optional)
-Download `SHA256SUMS-linux.txt` or `SHA256SUMS-macos.txt` from the release page and run:
+Download `SHA256SUMS-linux.txt`, `SHA256SUMS-macos.txt`, or `SHA256SUMS-windows.txt` from the release page and run:
 ```bash
 sha256sum -c SHA256SUMS-linux.txt --ignore-missing
 ```
@@ -145,17 +155,23 @@ pm3 serve ./dist 8080 --spa --name frontend
 # Generate ecosystem template
 pm3 init [full|simple|json|yaml|toml]
 
-# Boot startup service
-pm3 startup systemd --user        # Rootless user service (no sudo needed)
-sudo pm3 startup systemd -u $USER # System-wide boot service
+# Boot / logon startup service
+pm3 startup systemd --user        # Linux rootless user service (no sudo needed)
+sudo pm3 startup systemd -u $USER # Linux system-wide boot service
+pm3 startup windows --user        # Windows logon startup task (no Admin needed)
 pm3 unstartup [--user]
 
 # SSH + Git deployment (PM2 deploy config format)
 pm3 deploy ecosystem.config.js production setup
 pm3 deploy ecosystem.config.js production
 
-# Shell tab-completion
+# Shell tab-completion (fish, zsh, bash, powershell)
 pm3 completion fish > ~/.config/fish/completions/pm3.fish
+pm3 completion powershell >> $PROFILE
+
+# In-place GitHub self-update (does not conflict with PM2's `update` command)
+pm3 self-update --check           # Check GitHub Releases for a newer version
+pm3 self-update                   # Download, verify SHA-256, replace binary & reload daemon
 ```
 
 ---
@@ -189,7 +205,13 @@ sudo ./install.sh
 ## Uninstall
 
 ```bash
+# Linux / macOS
 ./uninstall.sh
+```
+
+```powershell
+# Windows (PowerShell)
+.\uninstall.ps1
 ```
 
 *(Your `~/.pm2` dumps, backups, and log files are never deleted.)*

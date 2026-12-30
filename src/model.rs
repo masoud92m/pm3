@@ -149,7 +149,13 @@ impl Default for AppSpec {
             args: Vec::new(),
             interpreter: "auto".to_string(),
             interpreter_args: Vec::new(),
-            cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/")),
+            cwd: std::env::current_dir().unwrap_or_else(|_| {
+                if cfg!(windows) {
+                    PathBuf::from("C:\\")
+                } else {
+                    PathBuf::from("/")
+                }
+            }),
             exec_mode: ExecMode::Fork,
             instances: 1,
             env: BTreeMap::new(),

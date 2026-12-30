@@ -54,9 +54,25 @@ impl PmPaths {
             }
         }
         if let Ok(h) = env::var("HOME") {
-            return PathBuf::from(h).join(".pm2");
+            if !h.trim().is_empty() {
+                return PathBuf::from(h).join(".pm2");
+            }
         }
-        PathBuf::from("/tmp/.pm2")
+        #[cfg(windows)]
+        {
+            if let Ok(up) = env::var("USERPROFILE") {
+                if !up.trim().is_empty() {
+                    return PathBuf::from(up).join(".pm2");
+                }
+            }
+            if let (Ok(drive), Ok(path)) = (env::var("HOMEDRIVE"), env::var("HOMEPATH")) {
+                let combined = format!("{drive}{path}");
+                if !combined.trim().is_empty() {
+                    return PathBuf::from(combined).join(".pm2");
+                }
+            }
+        }
+        env::temp_dir().join(".pm2")
     }
 
     pub fn from_home(home: PathBuf) -> Self {
@@ -131,7 +147,10 @@ impl PmPaths {
 pub fn sanitize_filename(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
     for ch in name.chars() {
-        if ch == '/' || ch == '\\' || ch == '\0' || ch == ':' {
+        if matches!(
+            ch,
+            '/' | '\\' | '\0' | ':' | '<' | '>' | '"' | '|' | '?' | '*'
+        ) {
             out.push('-');
         } else {
             out.push(ch);
@@ -142,6 +161,14 @@ pub fn sanitize_filename(name: &str) -> String {
     } else {
         out
     }
+}
+
+pub fn is_null_device(path: &Path) -> bool {
+    if path == Path::new("/dev/null") {
+        return true;
+    }
+    let s = path.to_string_lossy();
+    s.eq_ignore_ascii_case("nul") || s.eq_ignore_ascii_case("\\\\.\\nul")
 }
 
 pub fn now_epoch_ms() -> u64 {
@@ -156,7 +183,7 @@ pub fn write_atomic(target: &Path, data: &[u8]) -> io::Result<()> {
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
     }
-    let pid = unsafe { libc::getpid() };
+    let pid = std::process::id();
     let tmp_name = format!(
         ".{}.pm3tmp.{}",
         target
@@ -175,5 +202,26 @@ pub fn write_atomic(target: &Path, data: &[u8]) -> io::Result<()> {
         f.write_all(data)?;
         let _ = f.sync_all();
     }
-    fs::rename(&tmp_path, target)
+    #[cfg(windows)]
+    {
+        let mut last_err = None;
+        for _ in 0..5 {
+            match fs::rename(&tmp_path, target) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    last_err = Some(e);
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+            }
+        }
+        if fs::copy(&tmp_path, target).is_ok() {
+            let _ = fs::remove_file(&tmp_path);
+            return Ok(());
+        }
+        Err(last_err.unwrap_or_else(|| io::Error::other("rename failed")))
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(&tmp_path, target)
+    }
 }

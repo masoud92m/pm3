@@ -14,6 +14,7 @@ use crate::ops::{
     takeover_from_pm2,
 };
 use crate::paths::PmPaths;
+use crate::self_update::{run_self_update, SelfUpdateOptions};
 use crate::serve::{base64_encode, run_static_server, ServeConfig};
 use crate::tui::{print_describe, print_proc_table, run_monit_tui, stream_logs, LogSource};
 use std::collections::BTreeMap;
@@ -32,7 +33,12 @@ pub fn run_cli(args: Vec<String>) -> Result<(), String> {
 
     // Internal background worker entrypoints
     if args[0] == "__daemon" {
-        return crate::daemon::run_daemon_forever(paths);
+        let daemon_paths = args
+            .get(1)
+            .filter(|s| !s.trim().is_empty())
+            .map(|p| PmPaths::from_home(PathBuf::from(p)))
+            .unwrap_or(paths);
+        return crate::daemon::run_daemon_forever(daemon_paths);
     }
     if args[0] == "__serve-worker" {
         return run_serve_worker(&args[1..]);
@@ -435,6 +441,7 @@ pub fn run_cli(args: Vec<String>) -> Result<(), String> {
             print_diagnostic_report(&paths);
             Ok(())
         }
+        "self-update" | "selfupdate" | "upgrade" | "--self-update" => cmd_self_update(&paths, rest),
         "update" | "updatePM2" | "updatePM3" => {
             if is_daemon_running(&paths) {
                 println!("[PM3] Saving in-memory processes & reloading PM3 daemon...");
@@ -465,7 +472,8 @@ pub fn run_cli(args: Vec<String>) -> Result<(), String> {
             Ok(())
         }
         "completion" => {
-            let sh = rest.first().map(String::as_str).unwrap_or("fish");
+            let default_sh = if cfg!(windows) { "powershell" } else { "fish" };
+            let sh = rest.first().map(String::as_str).unwrap_or(default_sh);
             println!("{}", generate_shell_completion(sh)?);
             Ok(())
         }
@@ -1285,6 +1293,39 @@ fn handle_table_response(resp: RpcResponse) -> Result<(), String> {
     }
 }
 
+fn cmd_self_update(paths: &PmPaths, args: &[String]) -> Result<(), String> {
+    let mut opts = SelfUpdateOptions::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-c" | "--check" => opts.check_only = true,
+            "-f" | "--force" => opts.force = true,
+            "-v" | "--version" | "--tag" => {
+                i += 1;
+                opts.target_tag = args.get(i).cloned();
+            }
+            "-h" | "--help" => {
+                println!(
+                    "Usage: pm3 self-update [--check] [--force] [--version <vX.Y.Z>]\n\n\
+                     Checks GitHub Releases for a newer PM3 version, verifies SHA-256 checksum,\n\
+                     atomically replaces the pm3 binary, and reloads the active daemon if running."
+                );
+                return Ok(());
+            }
+            other if !other.starts_with('-') && opts.target_tag.is_none() => {
+                opts.target_tag = Some(other.to_string());
+            }
+            other => {
+                return Err(format!(
+                    "Unknown self-update option '{other}'. Run `pm3 self-update --help`."
+                ));
+            }
+        }
+        i += 1;
+    }
+    run_self_update(paths, opts)
+}
+
 fn find_flag_value(args: &[String], names: &[&str]) -> Option<String> {
     for i in 0..args.len() {
         if names.contains(&args[i].as_str()) {
@@ -1352,11 +1393,12 @@ DEPLOYMENT, SERVE & SYSTEM:
   pm3 serve [dir] [port] [--spa]         Built-in static HTTP/1.1 & SPA server (no Node needed!)
   pm3 init [full|simple|json|yaml|toml]  Generate ecosystem configuration file
   pm3 deploy <config> <env> [setup|...]  SSH + Git zero-dependency remote deployment
-  pm3 startup [systemd|openrc|launchd]   Install boot service (--user for rootless systemd!)
-  pm3 unstartup [--user]                 Remove boot service
+  pm3 startup [systemd|openrc|launchd|windows]  Install boot/logon service (--user for rootless!)
+  pm3 unstartup [--user]                 Remove boot/logon service
   pm3 set / get / conf / unset           Configure ~/.pm2/module_conf.json (pm2-logrotate, etc.)
-  pm3 update / pm3 kill                  Hot-reload or shut down PM3 daemon
-  pm3 completion [fish|zsh|bash]         Generate shell tab-completion script
+  pm3 self-update [--check] [--force]    Check GitHub & auto-update PM3 binary in-place
+  pm3 update / pm3 kill                  Hot-reload in-memory daemon or shut down PM3 daemon
+  pm3 completion [fish|zsh|bash|pwsh]    Generate shell tab-completion script
 "#,
         env!("CARGO_PKG_VERSION")
     );

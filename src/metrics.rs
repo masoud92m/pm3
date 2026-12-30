@@ -12,14 +12,18 @@ pub struct MetricsTracker {
 
 impl MetricsTracker {
     pub fn new() -> Self {
-        let clk_tck = unsafe {
-            let v = libc::sysconf(libc::_SC_CLK_TCK);
-            if v > 0 { v as f64 } else { 100.0 }
+        #[cfg(unix)]
+        let (clk_tck, page_size) = unsafe {
+            let ct = libc::sysconf(libc::_SC_CLK_TCK);
+            let ps = libc::sysconf(libc::_SC_PAGESIZE);
+            (
+                if ct > 0 { ct as f64 } else { 100.0 },
+                if ps > 0 { ps as u64 } else { 4096 },
+            )
         };
-        let page_size = unsafe {
-            let v = libc::sysconf(libc::_SC_PAGESIZE);
-            if v > 0 { v as u64 } else { 4096 }
-        };
+        #[cfg(windows)]
+        let (clk_tck, page_size) = (10_000_000.0, 4096u64); // Win32 FILETIME = 100ns ticks (10^7/sec)
+
         Self {
             prev: HashMap::new(),
             clk_tck,
@@ -71,7 +75,42 @@ impl MetricsTracker {
                 descendants,
             )
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(windows)]
+        {
+            let _ = self.page_size;
+            let mut tree = Vec::with_capacity(4);
+            crate::win32::collect_tree_pids_windows(root_pid, &mut tree);
+            let mut total_ticks = 0u64;
+            let mut total_rss = 0u64;
+            for &pid in &tree {
+                if let Some((ticks_100ns, rss_bytes)) = read_proc_stat_windows(pid) {
+                    total_ticks = total_ticks.saturating_add(ticks_100ns);
+                    total_rss = total_rss.saturating_add(rss_bytes);
+                }
+            }
+            let now = Instant::now();
+            let cpu = if let Some((prev_ticks, prev_at)) = self.prev.get(&pm_id) {
+                let dt = now.duration_since(*prev_at).as_secs_f64();
+                if dt >= 0.05 && total_ticks >= *prev_ticks {
+                    let delta_cpu_secs = (total_ticks - *prev_ticks) as f64 / self.clk_tck;
+                    ((delta_cpu_secs / dt) * 100.0 * 10.0).round() as f32 / 10.0
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
+            self.prev.insert(pm_id, (total_ticks, now));
+            let descendants: Vec<u32> = tree.into_iter().filter(|&p| p != root_pid).collect();
+            (
+                ProcMonit {
+                    memory: total_rss,
+                    cpu,
+                },
+                descendants,
+            )
+        }
+        #[cfg(all(unix, not(target_os = "linux")))]
         {
             let _ = (self.clk_tck, self.page_size);
             sample_process_fallback(root_pid)
@@ -98,7 +137,21 @@ pub fn self_rss_bytes() -> u64 {
         }
         0
     }
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(windows)]
+    {
+        use crate::win32::{GetCurrentProcess, K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+        unsafe {
+            let mut pmc = PROCESS_MEMORY_COUNTERS {
+                cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+                ..Default::default()
+            };
+            if K32GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb) != 0 {
+                return pmc.WorkingSetSize as u64;
+            }
+        }
+        0
+    }
+    #[cfg(all(unix, not(target_os = "linux")))]
     {
         unsafe {
             let mut usage: libc::rusage = std::mem::zeroed();
@@ -114,6 +167,50 @@ pub fn self_rss_bytes() -> u64 {
             }
         }
         0
+    }
+}
+
+#[cfg(windows)]
+fn read_proc_stat_windows(pid: u32) -> Option<(u64, u64)> {
+    use crate::win32::{
+        filetime_to_u64, CloseHandle, GetProcessTimes, K32GetProcessMemoryInfo, OpenProcess,
+        FILETIME, PROCESS_MEMORY_COUNTERS, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
+    };
+    unsafe {
+        let mut h = OpenProcess(
+            PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ,
+            0,
+            pid,
+        );
+        if h.is_null() {
+            h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        }
+        if h.is_null() {
+            return None;
+        }
+
+        let mut creation = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        let ticks = if GetProcessTimes(h, &mut creation, &mut exit, &mut kernel, &mut user) != 0 {
+            filetime_to_u64(kernel).saturating_add(filetime_to_u64(user))
+        } else {
+            0
+        };
+
+        let mut pmc = PROCESS_MEMORY_COUNTERS {
+            cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+            ..Default::default()
+        };
+        let rss = if K32GetProcessMemoryInfo(h, &mut pmc, pmc.cb) != 0 {
+            pmc.WorkingSetSize as u64
+        } else {
+            0
+        };
+
+        let _ = CloseHandle(h);
+        Some((ticks, rss))
     }
 }
 
@@ -185,7 +282,7 @@ pub fn collect_tree_pids_linux(root_pid: u32, out: &mut Vec<u32>) {
     }
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn sample_process_fallback(root_pid: u32) -> (ProcMonit, Vec<u32>) {
     use std::process::Command;
     let Ok(out) = Command::new("ps")
@@ -242,6 +339,7 @@ fn sample_process_fallback(root_pid: u32) -> (ProcMonit, Vec<u32>) {
 }
 
 /// Checks if a PID is currently alive in the OS process table.
+#[cfg(unix)]
 pub fn is_pid_alive(pid: u32) -> bool {
     if pid == 0 {
         return false;
@@ -254,6 +352,27 @@ pub fn is_pid_alive(pid: u32) -> bool {
             let err = *errno_ptr();
             err == libc::EPERM
         }
+    }
+}
+
+#[cfg(windows)]
+pub fn is_pid_alive(pid: u32) -> bool {
+    use crate::win32::{
+        CloseHandle, GetExitCodeProcess, GetLastError, OpenProcess, ERROR_ACCESS_DENIED,
+        PROCESS_QUERY_LIMITED_INFORMATION, STILL_ACTIVE,
+    };
+    if pid == 0 {
+        return false;
+    }
+    unsafe {
+        let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+        if h.is_null() {
+            return GetLastError() == ERROR_ACCESS_DENIED;
+        }
+        let mut code: u32 = 0;
+        let ok = GetExitCodeProcess(h, &mut code) != 0;
+        let _ = CloseHandle(h);
+        ok && code == STILL_ACTIVE
     }
 }
 
